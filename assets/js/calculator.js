@@ -426,6 +426,113 @@ function setRegion(r, fromUser) {
   $('feeField').hidden = r !== 'overseas';
   if (fromUser) syncPickUI();
 }
+/* ---------- 合併其他點數（v1.9）----------
+   主要點數之外，最多再加 4 種點數（合計 5 種），各自依兌換比例「整組」換成同一個兌換目標後相加。
+   例：小樹點 37,481 點換長榮 104 組＝104,000 哩，再加台新 Point 65,824 點換長榮 5,984 組＝77,792 哩。
+   合併的點數只看標準比例（不套世界卡等身分優惠、也不套轉點加成）。 */
+const MERGE_MAX = 4;
+let merge = [];                                    // [{ sys: 點數系統 id, pts: 點數 }]
+const sameFamily = (a, b) => a.id === b.id || a.alt === b.id || b.alt === a.id;
+const mergeProg = (s, prog) => prog ? s.programs.find(p => p.short === prog.short && !p.only && !p.any) || null : null;
+const mergeChoices = main => SYSTEMS.filter(s => !sameFamily(s, main) && s.currency !== 'USD');
+function mergeDetail(main, prog) {
+  return merge.map(m => {
+    const s = sysById(m.sys), p = s && !sameFamily(s, main) ? mergeProg(s, prog) : null;
+    if (!p || !(m.pts > 0)) return { sys: s, short: s ? s.short : '', unit: s ? s.unit || '點' : '點', pts: m.pts || 0, prog: p, blocks: 0, miles: 0, left: m.pts || 0 };
+    const blocks = Math.floor(m.pts / p.pts + 1e-9);
+    return { sys: s, short: s.short, unit: s.unit || '點', pts: m.pts, prog: p, blocks, miles: blocks * p.miles, left: m.pts - blocks * p.pts };
+  });
+}
+// 還要刷多少：先用合併點數的哩程，再用「已有點數＋消費點數」湊整組；回傳 NT$（null＝沒有回饋率算不出來）
+function spendFor(c, T) {
+  if (!c.blkPts) {                                 // 舊版存下的比較列：沿用連續計算
+    const need = Math.max(0, T - (c.ownMiles || 0));
+    return need <= 0 ? 0 : c.perMile == null ? null : need * c.perMile;
+  }
+  const rest = T - (c.mergeMiles || 0);
+  if (rest <= 0) return 0;
+  const needPts = Math.ceil(rest / c.blkMiles - 1e-9) * c.blkPts - (c.own || 0);
+  if (needPts <= 0) return 0;
+  return c.ntPerPt == null ? null : needPts * c.ntPerPt;
+}
+function mergeInit() {
+  const own = $('ownField'); if (!own || $('mergeField')) return;
+  const tip = own.querySelector('.tip');
+  if (tip) tip.dataset.tip = '手上已經累積的點數，會依每組兌換比例換成哩程（不足一組的零頭換不了）。只想算手上點數能換幾張票，消費金額可以填 0。';
+  const css = document.createElement('style');
+  // 頁首是固定在頂端的（sticky），自動捲到計算機或比較區時要預留頁首高度，不然最上面會被擋住
+  css.textContent = `#calc-main,#compare,.calculator,.compare{scroll-margin-top:96px}
+@media(max-width:700px){#calc-main,#compare,.calculator,.compare{scroll-margin-top:80px}}
+.merge-field{font-size:10px;font-weight:700;color:#4b6555}
+.merge-field .flabel small{font-weight:400;color:#8b9a8d;margin-left:6px}
+.mg-row{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) 34px;gap:8px;align-items:center;margin-top:8px}
+.mg-row select{height:42px;border:1px solid #b7cbb8;background:#fbfcf8;color:var(--green);font:700 13px 'Noto Sans TC',sans-serif;padding:0 8px;min-width:0}
+.mg-row .inputbox{height:42px;margin-top:0}.mg-row .inputbox input{font-size:17px}
+.calc-form .mg-del{margin:0;width:34px;height:34px;padding:0;justify-content:center;border:1px solid #d1ddcf;background:#fff;color:#738176;font:400 18px 'DM Sans';border-radius:50%}
+.calc-form .mg-del:hover{background:#f0f1e7}
+.mg-out{grid-column:1/-1;font-weight:400;font-size:11px;color:#738176;margin-top:-2px}.mg-out.off{color:#a3655a}
+.calc-form .mg-add{margin-top:10px;width:auto;display:inline-flex;gap:6px;padding:8px 14px;background:#fff;color:var(--green);border:1px dashed #a9c1a8;font:700 12px 'Noto Sans TC',sans-serif}
+.calc-form .mg-add:hover{background:#f0f1e7}.calc-form .mg-add[hidden]{display:none}
+.mg-sum{display:block;margin-top:8px;font-size:12px;color:var(--green)}.mg-sum b{color:#967432}`;
+  document.head.appendChild(css);
+  own.insertAdjacentHTML('afterend', `<div class="merge-field span2" id="mergeField"><div class="flabel">合併其他點數<small>選填，最多再加 ${MERGE_MAX} 種，各自整組換成同一個兌換目標後相加</small></div>
+    <div id="mergeRows"></div><button type="button" class="mg-add" id="mergeAdd">＋ 加入其他點數</button><small class="mg-sum" id="mergeSum" hidden></small></div>`);
+  $('mergeAdd').addEventListener('click', () => {
+    if (merge.length >= MERGE_MAX) return;
+    const main = currentSystem(), prog = currentProgram(), used = new Set(merge.map(m => m.sys));
+    const ch = mergeChoices(main), pick = ch.find(s => !used.has(s.id) && mergeProg(s, prog)) || ch.find(s => !used.has(s.id)) || ch[0];
+    merge.push({ sys: pick.id, pts: 0 }); mergeBuild(); render();
+    const ins = $('mergeRows').querySelectorAll('.mg-pts'); if (ins.length) ins[ins.length - 1].focus();
+  });
+  $('mergeRows').addEventListener('change', e => {
+    const sel = e.target.closest('.mg-sys'); if (!sel) return;
+    merge[+sel.dataset.i].sys = sel.value; render();
+  });
+  $('mergeRows').addEventListener('input', e => {
+    const el = e.target.closest('.mg-pts'); if (!el) return;
+    const d = el.value.replace(/\D/g, ''); el.value = d ? Number(d).toLocaleString('en-US') : '';
+    merge[+el.dataset.i].pts = +d || 0; render();
+  });
+  $('mergeRows').addEventListener('click', e => {
+    const b = e.target.closest('.mg-del'); if (!b) return;
+    merge.splice(+b.dataset.i, 1); mergeBuild(); render();
+  });
+  mergeBuild();
+}
+function mergeBuild() {                            // 新增／刪除列時才重建，打字時不重建（避免游標跳掉）
+  if (!$('mergeRows')) return;
+  $('mergeRows').innerHTML = merge.map((m, i) => `<div class="mg-row"><select class="mg-sys" data-i="${i}" aria-label="點數系統"></select>
+    <div class="inputbox"><input class="mg-pts" data-i="${i}" type="text" inputmode="numeric" autocomplete="off" placeholder="點數" value="${m.pts ? m.pts.toLocaleString('en-US') : ''}"><span class="mg-unit">點</span></div>
+    <button type="button" class="mg-del" data-i="${i}" aria-label="移除">×</button><small class="mg-out"></small></div>`).join('');
+  $('mergeAdd').hidden = merge.length >= MERGE_MAX;
+  mergeSync();
+}
+function mergeSync() {                             // 每次重算：更新選單可選狀態與每列換算結果
+  if (!$('mergeRows')) return;
+  const main = currentSystem(), prog = currentProgram(), md = mergeDetail(main, prog), target = prog ? prog.short : '';
+  const ch = mergeChoices(main);
+  $('mergeRows').querySelectorAll('.mg-row').forEach((row, i) => {
+    const m = merge[i], d = md[i], sel = row.querySelector('.mg-sys');
+    if (!ch.some(s => s.id === m.sys)) m.sys = (ch.find(s => mergeProg(s, prog)) || ch[0]).id;
+    sel.innerHTML = ch.map(s => `<option value="${s.id}"${s.id === m.sys ? ' selected' : ''}>${s.name}${mergeProg(s, prog) ? '' : `（不能換${target}）`}</option>`).join('');
+    row.querySelector('.mg-unit').textContent = d.unit;
+    const out = row.querySelector('.mg-out');
+    out.classList.toggle('off', !d.prog);
+    out.textContent = !d.prog ? `${d.short} 不能換成${target}，這列不計入`
+      : !d.pts ? `${d.prog.pts.toLocaleString('en-US')} ${d.unit} 換 ${d.prog.miles.toLocaleString('en-US')} ${prog.unit || '哩'}`
+      : `${d.blocks.toLocaleString('en-US')} 組 × ${d.prog.miles.toLocaleString('en-US')} ＝ ${d.miles.toLocaleString('en-US')} ${prog.unit || '哩'}${d.left > 0 ? `（剩 ${Math.round(d.left).toLocaleString('en-US')} ${d.unit}不足一組）` : ''}`;
+  });
+  const sum = md.reduce((a, d) => a + d.miles, 0);
+  $('mergeSum').hidden = !(sum > 0);
+  if (sum > 0) $('mergeSum').innerHTML = `合併點數共可換 <b>${sum.toLocaleString('en-US')}</b> ${prog.unit || '哩'}，已加進可得哩程`;
+}
+const mergeTag = () => merge.filter(m => m.pts > 0 && sysById(m.sys)).map(m => `${m.sys}:${m.pts}`).join(',');
+function mergeFromTag(tag) {
+  merge = String(tag || '').split(',').map(x => x.split(':')).filter(([id, p]) => sysById(id) && +p > 0)
+    .slice(0, MERGE_MAX).map(([id, p]) => ({ sys: id, pts: +p }));
+  mergeBuild();
+}
+
 function compute() {
   const r = computeBase();
   if (!r.ok) return r;
@@ -433,23 +540,29 @@ function compute() {
   const k = 1 + fee / 100;              // 實際付出 = 消費金額 ×（1＋手續費），點數／哩程仍以消費金額計算
   r.region = region; r.fee = fee;
   if (r.perMile != null) r.perMile *= k; if (r.perMileUSD) r.perMileUSD *= k;
+  r.ntPerPt = r.perMile != null ? r.perMile * r.blkMiles / r.blkPts : null;   // 每 1 點的成本（含手續費），算「還要刷多少」用
   return r;
 }
 function computeBase() {
   const sys = currentSystem(), prog = currentProgram();
   const spend = Math.max(0, num('spend')), rate = Math.max(0, num('rate')), bonus = Math.max(0, num('bonus'));
-  const own = Math.max(0, num('own'));                       // 目前已有點數（選填）：直接加進可換哩程，不影響每哩成本
+  const own = Math.max(0, num('own'));                       // 目前已有點數（選填）：依每組兌換比例換算後加進可換哩程，不影響每哩成本
+  const md = mergeDetail(sys, prog), mergeMiles = md.reduce((a, m) => a + m.miles, 0), hasMerge = md.some(m => m.pts > 0);
   if (!prog) return { ok: false, msg: `${sys.name} 的兌換比例還沒有資料，補上後就能計算。` };
   const unit = prog.unit || '哩', label = pickLabel(), k = 1 + bonus / 100;
   // 把已有點數加進結果；回饋率沒填但有已有點數時，仍可算出可換哩程（每哩成本顯示為 —）
+  // 點數只能整組兌換（例：360 點換 1,000 哩），不足一組的零頭換不了：消費累積＋已有點數合計後再算組數
   const withOwn = (r, ptsPer) => {
-    r.own = own; r.ownMiles = own / ptsPer * prog.miles * k;
-    r.spendMiles = r.miles; r.points += own; r.miles += r.ownMiles;
+    const blkMiles = prog.miles * k, total = r.points + own, blocks = Math.floor(total / ptsPer + 1e-9);
+    r.blkPts = ptsPer; r.blkMiles = blkMiles; r.blocks = blocks; r.leftPts = Math.max(0, total - blocks * ptsPer);
+    r.own = own; r.merge = md; r.mergeMiles = mergeMiles;
+    r.ownMiles = Math.floor(own / ptsPer + 1e-9) * blkMiles + mergeMiles;   // 已有點數（含合併）可換的哩程
+    r.spendMiles = r.miles; r.points = total; r.miles = blocks * blkMiles + mergeMiles;
     return r;
   };
   if (sys.earn) {                                             // 依卡別每幾元累積 1 點，再依兌換比例轉哩程
     const per = earnPer();
-    if (per <= 0 && own <= 0) return { ok: false, msg: '請填寫累積比例（每幾元累積 1 點，例：每 18 元輸入 18）。' };
+    if (per <= 0 && own <= 0 && !hasMerge) return { ok: false, msg: '請填寫累積比例（每幾元累積 1 點，例：每 18 元輸入 18）。' };
     const points = per > 0 ? spend / per : 0;
     const miles = points / prog.pts * prog.miles * k;
     const perMile = per > 0 ? per * (prog.pts / prog.miles) / k : null;
@@ -457,7 +570,7 @@ function computeBase() {
       ratio: earnRatio(sys, prog, per) }, prog.pts);
   }
   if (sys.currency === 'USD') {
-    if (rate <= 0 && own <= 0) return { ok: false, msg: '請輸入回饋倍數（例：每 1 美元 5 倍輸入 5）。' };
+    if (rate <= 0 && own <= 0 && !hasMerge) return { ok: false, msg: '請輸入回饋倍數（例：每 1 美元 5 倍輸入 5）。' };
     const pts = spend * rate;                                   // 取得的 ROVE Miles
     const miles = pts / prog.pts * prog.miles * k;
     const perMileUSD = rate > 0 ? (prog.pts / prog.miles) / rate / k : null;
@@ -465,7 +578,7 @@ function computeBase() {
       perMileUSD, perMile: perMileUSD != null ? perMileUSD * FX.mid : null, fx: FX.mid,
       ratio: `${fmt(prog.pts, 2)} ROVE Miles → ${fmt(prog.miles, 2)} ${unit}` }, prog.pts);
   }
-  if (rate <= 0 && own <= 0) return { ok: false, msg: '請輸入消費回饋率（例：3% 輸入 3）。' };
+  if (rate <= 0 && own <= 0 && !hasMerge) return { ok: false, msg: '請輸入消費回饋率（例：3% 輸入 3）。' };
   const extra = opExtraPoints(sys, spend);                    // OPENPOINT 滿額／iCashPay 加贈點數
   const pts = ptsOf(prog);                                    // 世界卡身分：長榮、亞萬、華航套用優惠比例
   const points = spend * rate / 100 + extra.total;
@@ -514,7 +627,10 @@ function renderCore() {
   const pu = r.usd ? ' ROVE Miles' : ' ' + (r.sys.earn ? r.sys.unit : '點');
   $('pointsOut').innerHTML = fmt(r.points, 2) + pu
     + (r.extra > 0 ? `<small class="sub-val">含活動加贈 ${fmt(r.extra)} 點</small>` : '')
-    + (r.own > 0 ? `<small class="sub-val">含已有點數 ${fmt(r.own)}${pu}</small>` : '');
+    + (r.own > 0 ? `<small class="sub-val">含已有點數 ${fmt(r.own)}${pu}</small>` : '')
+    + (r.leftPts >= 0.5 ? `<small class="sub-val">每 ${fmt(r.blkPts, 2)}${pu}換一組，剩 ${fmt(r.leftPts)}${pu}不足一組換不了</small>` : '')
+    + (r.mergeMiles > 0 ? `<small class="sub-val">另合併 ${r.merge.filter(m => m.miles > 0).map(m => `${m.short} ${fmt(m.pts)} 點`).join('、')}，可換 ${fmt(r.mergeMiles)} ${r.unit}</small>` : '');
+  mergeSync();
   if (r.sys.id === 'openpoint') {
     const e = opExtraPoints(r.sys, r.spend);
     $('opSum').textContent = e.total > 0
@@ -532,11 +648,14 @@ function renderCore() {
 function addCompare() {
   const r = compute();
   if (!r.ok || compare.length >= MAX) return;
+  const mg = (r.merge || []).filter(m => m.miles > 0);
   compare.push({
-    sys: r.label, prog: r.prog.short, unit: r.unit, ratio: r.ratio, earn: r.earn || null,
+    sys: r.label + mg.map(m => '＋' + m.short).join(''), prog: r.prog.short, unit: r.unit, ratio: r.ratio, earn: r.earn || null,
     rate: r.rate, bonus: r.bonus, spend: r.spend, miles: r.miles, perMile: r.perMile,
     usd: !!r.usd, perMileUSD: r.perMileUSD || null, extra: r.extra || 0, fee: r.fee || 0, fixed: !!r.prog.any, plan: planOf(r.prog),
     own: r.own || 0, ownMiles: r.ownMiles || 0, ownUnit: r.usd ? 'ROVE Miles' : r.sys.earn ? r.sys.unit : '點',
+    blkPts: r.blkPts, blkMiles: r.blkMiles, ntPerPt: r.ntPerPt, mergeMiles: r.mergeMiles || 0,
+    merge: (r.merge || []).filter(m => m.miles > 0).map(m => ({ short: m.short, pts: m.pts, unit: m.unit, miles: m.miles })),
     tk: ticket ? { id: ticket.award.id, match: ticket.award.match, miles: ticket.miles, tax: ticket.tax, label: ticket.label } : null,
   });
   save(); renderCompare(); render();
@@ -549,19 +668,21 @@ try { cmpSort = localStorage.getItem(SORT_KEY); } catch (e) {}
 function costOf(c) {                            // 這一列換自己那張機票的總成本；沒有機票或兌換目標不符時為 null
   const t = c.tk; if (!t) return null;
   if (!(t.id === 'custom' || c.fixed || t.match.some(k => c.prog.includes(k)))) return null;
-  const need = Math.max(0, t.miles - (c.ownMiles || 0));          // 扣掉已有點數換得的哩程後，還要靠消費累積的部分
-  if (need > 0 && c.perMile == null) return null;
-  const spend = need > 0 ? Math.ceil(need * c.perMile - 1e-6) : 0, tax = t.tax || 0;
+  const s1 = spendFor(c, t.miles);                // 扣掉已有點數（含合併）後，還要靠消費累積的部分（整組兌換）
+  if (s1 == null) return null;
+  const spend = s1 > 0 ? Math.ceil(s1 - 1e-6) : 0, tax = t.tax || 0;
   // 可換 2 張以上時，另外算出全部張數的總成本（消費金額＋每張稅金 × 張數）
   const n = Math.floor(c.miles / t.miles + 1e-9);
   let totalN = null;
   if (n >= 2) {
-    const needN = Math.max(0, n * t.miles - (c.ownMiles || 0));
-    const spendN = needN > 0 ? (c.perMile != null ? Math.ceil(needN * c.perMile - 1e-6) : null) : 0;
+    const sN = spendFor(c, n * t.miles);
+    const spendN = sN == null ? null : sN > 0 ? Math.ceil(sN - 1e-6) : 0;
     if (spendN != null) totalN = spendN + tax * n;
   }
   return { spend, tax, total: spend + tax, own: (c.ownMiles || 0) > 0, n, totalN };
 }
+// 每一列都靠「已有點數」就夠換票（不用再消費）：總成本只剩稅金，比的應該是可換幾張機票
+const redeemOnly = costRows => costRows.length > 0 && costRows.every(r => r.cost.spend === 0);
 function renderCompare() {
   const ct = $('cmpTicket');                    // 還沒有任何一列記錄機票時，提示可以先選目標機票
   if (ct) { ct.hidden = !compare.length || compare.some(c => c.tk);
@@ -577,25 +698,34 @@ function renderCompare() {
   $('cmpDesc').textContent = mode === 'cost'
     ? '依換票總成本由低到高排列，長條為換票總成本（消費金額＋稅金與燃油附加費），越短越省。'
     : '每消費幾元可換 1 哩，數字越小代表累積越快。長條為每消費 1 萬元可得的哩程。';
+  if (mode === 'cost' && redeemOnly(costRows)) $('cmpDesc').textContent = '已有點數就夠換票，不需要再消費：請看每個方案「可換幾張機票」；產生比較圖時也會改成比張數。';
   $('cmpNote').hidden = costRows.length < 2;
   const per10k = c => c.perMile ? 10000 / c.perMile : 0;
   const maxSpeed = Math.max(...compare.map(per10k), 1), maxCost = Math.max(...costRows.map(r => r.cost.total), 1);
   const fastest = compare.length > 1 ? Math.min(...compare.map(c => c.perMile ?? Infinity)) : null;
-  const mostMiles = compare.length > 1 ? Math.max(...compare.map(c => Math.floor(c.miles))) : null;   // 「累積最多哩程」：可得哩程最多的一列
-  const cheapest = costRows.length > 1 ? Math.min(...costRows.map(r => r.cost.total)) : null;
+  const sameMiles = compare.every(c => Math.floor(c.miles) === Math.floor(compare[0].miles));   // 全部一樣就不標「累積最多」
+  const mostMiles = compare.length > 1 && !sameMiles ? Math.max(...compare.map(c => Math.floor(c.miles))) : null;
+  const redeem = mode === 'cost' && redeemOnly(costRows);       // 已有點數就夠換票：長條改比可換張數
+  const nOf = c => c.tk ? Math.floor(c.miles / c.tk.miles + 1e-9) : 0;
+  const maxN = Math.max(...costRows.map(r => nOf(r.c)), 1);   // 「累積最多哩程」：可得哩程最多的一列
+  const sameCost = costRows.every(r => r.cost.total === costRows[0].cost.total);   // 全部一樣（例：都是 NT$ 0）就不標最低
+  const cheapest = costRows.length > 1 && !sameCost ? Math.min(...costRows.map(r => r.cost.total)) : null;
   if (mode === 'cost') rows.sort((a, b) => (a.cost ? a.cost.total : Infinity) - (b.cost ? b.cost.total : Infinity) || a.i - b.i);
   else rows.sort((a, b) => (a.c.perMile ?? Infinity) - (b.c.perMile ?? Infinity) || a.i - b.i);
   $('compareList').innerHTML = rows.map(({ c, i, cost }) => {
     const cond = [c.usd ? (c.fee ? `臺灣卡付款 · 手續費 ${fmt(c.fee, 2)}%` : '美國卡付款 · 免手續費') : (c.fee ? `國外消費 · 手續費 ${fmt(c.fee, 2)}%` : ''),c.usd ? `每 1 美元 ${fmt(c.rate, 2)} 倍` : (c.rate != null ? `回饋 ${fmt(c.rate, 2)}%` : ''),
       c.extra ? `活動加贈 ${fmt(c.extra)} 點` : '', c.bonus ? `加成 ${fmt(c.bonus, 1)}%` : '', c.usd ? `消費 US$ ${fmt(c.spend)}` : `消費 NT$ ${fmt(c.spend)}`,
-      c.own ? `已有 ${fmt(c.own)} ${c.ownUnit || '點'}` : ''].filter(Boolean).join('　·　');
+      c.own ? `已有 ${fmt(c.own)} ${c.ownUnit || '點'}` : '', ...(c.merge || []).map(m => `合併 ${m.short} ${fmt(m.pts)} ${m.unit || '點'}`)].filter(Boolean).join('　·　');
     const isFast = fastest != null && c.perMile === fastest, isCheap = cheapest != null && cost && cost.total === cheapest;
     const hi = mode === 'cost' ? isCheap : isFast;
     const isMost = mostMiles != null && Math.floor(c.miles) === mostMiles;
     const canRedeem = cost && c.miles >= c.tk.miles;                // 這組消費累積的哩程已經夠換這張機票
     const tags = (isCheap ? '<em class="tag-cheap">總花費最低</em>' : '') + (isMost ? '<em>累積最多哩程</em>' : '')
       + (canRedeem ? `<em class="tag-ok">${Math.floor(c.miles / c.tk.miles + 1e-9) >= 2 ? `恭喜！可換 ${Math.floor(c.miles / c.tk.miles + 1e-9)} 張機票` : '恭喜！已經可換機票'}</em>` : '');
-    const bar = mode === 'cost'
+    const bar = redeem
+      ? (cost ? `<div class="cmp-bar"><div class="track"><i style="width:${(nOf(c) / maxN * 100).toFixed(1)}%"></i></div><span>可換 ${nOf(c)} 張${nOf(c) ? `・換完剩 ${fmt(Math.floor(c.miles - nOf(c) * c.tk.miles))} 哩` : `・還差 ${fmt(Math.ceil(c.tk.miles - c.miles))} 哩`}${cost.tax ? `・稅金每張 NT$ ${fmt(cost.tax)}` : ''}</span></div>`
+              : '<div class="cmp-bar none"><div class="track"></div><span>兌換目標不同</span></div>')
+      : mode === 'cost'
       ? (cost ? `<div class="cmp-bar"><div class="track"><i style="width:${(cost.total / maxCost * 100).toFixed(1)}%"></i></div><span>${cost.totalN != null ? `換 ${cost.n} 張票總成本 NT$ ${fmt(cost.totalN)}${cost.totalN === cost.total * cost.n ? `（每張 NT$ ${fmt(cost.total)}）` : ''}` : `換票總成本 NT$ ${fmt(cost.total)}`}</span></div>`
               : '<div class="cmp-bar none"><div class="track"></div><span>未算出總成本</span></div>')
       : `<div class="cmp-bar"><div class="track"><i style="width:${(per10k(c) / maxSpeed * 100).toFixed(1)}%"></i></div><span>每消費 NT$ 1 萬 ≈ ${fmt(per10k(c))} ${c.unit}</span></div>`;
@@ -610,7 +740,7 @@ function renderCompare() {
 }
 function resetCalc() {
   setRegion('domestic', false); $('fee').value = '1.5';
-  scheme = 'now'; $('holder').checked = false; memo.EARN.rate = ''; $('own').value = '';
+  scheme = 'now'; $('holder').checked = false; memo.EARN.rate = ''; $('own').value = ''; merge = []; mergeBuild();
   $('system').value = $('system').options[0].value; fillPrograms();
   $('spend').value = ''; $('rate').value = ''; $('bonus').value = '0';
   memo.USD = { spend: '', rate: '' };
@@ -619,7 +749,7 @@ function resetCalc() {
 }
 
 /* ---------- 綁定事件 ---------- */
-fillSystems(); fillPrograms();
+fillSystems(); fillPrograms(); mergeInit();
 $('system').addEventListener('change', () => { const p = currentProgram(); fillPrograms(p && p.short); render(); });
 $('program').addEventListener('change', render);
 $('earnCard').addEventListener('change', () => { fillPrograms((currentProgram() || {}).short); render(); });
@@ -790,24 +920,25 @@ function renderTicket() {
     // 已有點數：先扣掉已有點數能換的哩程，剩下的才需要靠消費累積
     const own = r.ownMiles || 0, need = Math.max(0, miles - own);
     let main;
-    if (own <= 0) {
-      const spend = miles * r.perMile;
-      main = `<small>換這張機票需要消費</small><strong>NT$ ${fmt(Math.ceil(spend - 1e-6))}</strong>${tkFormula(r, miles, spend)}`;
-    } else if (need === 0) {
+    const spend1 = spendFor(r, miles);
+    if (own <= 0 && r.perMile != null) {
+      main = `<small>換這張機票需要消費</small><strong>NT$ ${fmt(Math.ceil(spend1 - 1e-6))}</strong>${tkFormula(r, miles, spend1)}`;
+    } else if (spend1 === 0) {
       main = `<small>已有點數就夠換這張機票了</small><strong>不用再消費</strong><span>已有點數可換 ${fmt(Math.floor(own))} 哩 ≥ 所需 ${fmt(miles)} 哩</span>`;
-    } else if (r.perMile != null) {
-      const spend = need * r.perMile;
-      main = `<small>扣掉已有點數，換這張機票需要消費</small><strong>NT$ ${fmt(Math.ceil(spend - 1e-6))}</strong><span>所需 ${fmt(miles)} 哩 － 已有點數可換 ${fmt(Math.floor(own))} 哩 ＝ 還差 ${fmt(Math.ceil(need))} 哩</span>${tkFormula(r, Math.ceil(need), spend)}`;
+    } else if (spend1 != null) {
+      main = `<small>扣掉已有點數，換這張機票需要消費</small><strong>NT$ ${fmt(Math.ceil(spend1 - 1e-6))}</strong><span>所需 ${fmt(miles)} 哩 － 已有點數可換 ${fmt(Math.floor(own))} 哩 ＝ 還差 ${fmt(Math.ceil(need))} 哩</span>${tkFormula(r, miles, spend1)}`;
     } else {
       main = `<small>扣掉已有點數，換這張機票需要消費</small><strong>—</strong><span>還差 ${fmt(Math.ceil(need))} 哩，填寫回饋率就能算出還要刷多少</span>`;
     }
     // 可換幾張：已有點數＋這次消費合計的哩程
     const total = r.miles, n = Math.floor(total / miles + 1e-9), rest = total - n * miles;
     const gap = n === 0 ? Math.ceil(miles - total) : 0;
+    const sAll = n === 0 ? spendFor(r, miles) : null;             // 從零開始要刷的總額，扣掉這次已經刷的（含手續費）
+    const more = sAll == null ? null : Math.max(0, sAll - r.spend * (1 + (r.fee || 0) / 100) * (r.usd ? r.fx : 1));
     const countLine = `<div class="tk-count${n > 0 ? ' ok' : ''}">${own > 0 ? '已有點數＋這次消費' : '這次消費'}合計 ${fmt(Math.floor(total))} 哩：`
-      + (n > 0 ? `<b>可換 ${n} 張</b>，剩餘 ${fmt(Math.floor(rest))} 哩${n >= 2 && tax > 0 ? `；稅金與燃油附加費每張 NT$ ${fmt(tax)}，${n} 張共 <b>NT$ ${fmt(tax * n)}</b>` : ''}` : `<b>還差 ${fmt(gap)} 哩</b>${r.perMile != null ? `，約需再消費 NT$ ${fmt(Math.ceil(gap * r.perMile - 1e-6))}` : ''}`)
+      + (n > 0 ? `<b>可換 ${n} 張</b>，剩餘 ${fmt(Math.floor(rest))} 哩${n >= 2 && tax > 0 ? `；稅金與燃油附加費每張 NT$ ${fmt(tax)}，${n} 張共 <b>NT$ ${fmt(tax * n)}</b>` : ''}` : `<b>還差 ${fmt(gap)} 哩</b>${more != null ? `，約需再消費 NT$ ${fmt(Math.ceil(more - 1e-6))}` : ''}`)
       + `</div>`;
-    const ownNote = own > 0 ? '<em class="tk-note">實際轉點可能有最低門檻與單位限制（例如每次至少轉 3,000 點、以 500 點為單位），零頭點數不一定能全部轉出。</em>' : '';
+    const ownNote = own > 0 ? '<em class="tk-note">已依每組兌換比例計算（例：360 點換 1,000 哩），不足一組的零頭點數不計入；實際轉點可能另有最低轉點門檻。</em>' : '';
     $('tkResult').innerHTML = `<div class="tk-main">${main}${countLine}${tkNote(a) ? `<em class="tk-note">${tkNote(a)}</em>` : ''}${ownNote}</div>
       <div class="tk-side"><div><small>另付稅金與燃油附加費（每張）</small><b>${tax > 0 ? 'NT$ ' + fmt(tax) : '未填寫'}</b>${tax > 0 && n >= 2 ? `<small class="tk-tax-n">換 ${n} 張共 NT$ ${fmt(tax * n)}</small>` : ''}</div>
       <div><small>機票</small><b class="tk-label">${label}</b></div></div>`;
@@ -818,15 +949,18 @@ function renderTicket() {
 // 所以一般回饋率的卡片改用「所需點數 ÷ 回饋率」呈現，讀者自己按計算機也算得出同一個數字。
 function tkFormula(r, miles, spend) {
   const total = Math.ceil(spend - 1e-6);
-  if (!r.extra && (r.earn || r.rate > 0)) {
-    const pts = r.earn || r.usd ? r.prog.pts : ptsOf(r.prog), need = miles * pts / r.prog.miles / (1 + (r.bonus || 0) / 100);
+  if (!r.extra && (r.earn || r.rate > 0) && r.blkPts) {
     const unit = r.usd ? 'ROVE Miles' : (r.sys.unit || '點'), mu = r.unit || '哩';
+    const rest = Math.max(0, miles - (r.mergeMiles || 0));
+    const blocks = Math.ceil(rest / r.blkMiles - 1e-9), gross = blocks * r.blkPts, need = Math.max(0, gross - (r.own || 0));
     const fee = r.fee ? ` ×（1＋${r.usd ? '' : '國外'}手續費 ${fmt(r.fee, 2)}%）` : '';
-    const l1 = `${fmt(miles)} ${mu} × ${fmt(pts, 2)} ${unit}／${fmt(r.prog.miles, 2)} ${mu}${r.bonus ? ` ÷（1＋加成 ${fmt(r.bonus, 1)}%）` : ''} ＝ ${fmt(need, 2)} ${unit}`;
+    const l0 = r.mergeMiles > 0 ? `${fmt(miles)} ${mu} － 合併點數 ${fmt(r.mergeMiles)} ${mu} ＝ ${fmt(rest)} ${mu}` : '';
+    const l1 = `${fmt(rest)} ${mu} 需換 ${fmt(blocks)} 組（每組 ${fmt(r.blkPts, 2)} ${unit} 換 ${fmt(r.blkMiles, 2)} ${mu}）＝ ${fmt(gross, 2)} ${unit}`
+      + (r.own > 0 ? ` － 已有 ${fmt(r.own)} ${unit} ＝ ${fmt(need, 2)} ${unit}` : '');
     const l2 = r.earn ? `${fmt(need, 2)} ${unit} × 每 ${fmt(r.earn, 2)} 元累積 1 點${fee} ≈ NT$ ${fmt(total)}`
       : r.usd ? `${fmt(need, 2)} ${unit} ÷ 每 1 美元 ${fmt(r.rate, 2)} 倍 × 匯率 ${fmt(r.fx, 3)}${fee} ≈ NT$ ${fmt(total)}`
       : `${fmt(need, 2)} ${unit} ÷ 回饋 ${fmt(r.rate, 2)}%${fee} ≈ NT$ ${fmt(total)}`;
-    return `<span>${l1}</span><span>${l2}</span>`;
+    return (l0 ? `<span>${l0}</span>` : '') + `<span>${l1}</span><span>${l2}</span>`;
   }
   return `<span>${fmt(miles)} 哩 × 每約 ${fmt(r.perMile, 2)} 元 1 哩 ≈ NT$ ${fmt(total)}（每哩成本為四捨五入後的數字）</span>`;
 }
@@ -893,7 +1027,7 @@ function alignToTicket() {
    其他參數：&to=兌換目標（例：長榮航空）&scheme=2027 &holder=1（世界卡／財管會員）&region=overseas &rate=回饋率
    &tk=哩程計畫:航線序號:艙等（y／pe／c）:價格等級序號（選填，華航／新航用）。舊網址的 ?sys=…&prog=序號 仍可使用。網址參數不會改變讀者記住的選法。
    分享連結另外會帶：&spend=消費金額 &bonus=加成 &fee=國外手續費 &opA～opD／&opm=each,once（OPENPOINT 加贈）
-   &trip=2（來回）&tax=稅金 &tkmiles／&tkair／&tkroute（自行輸入的機票）&from=share（開啟後捲到計算機） */
+   &own=已有點數（Threads 回覆連結用）&trip=2（來回）&tax=稅金 &tkmiles／&tkair／&tkroute（自行輸入的機票）&from=share（開啟後捲到計算機） */
 (function applyPreset() {
   const q = new URLSearchParams(location.search); if (![...q.keys()].length) return;
   const tk = (q.get('tk') || '').split(':');
@@ -930,6 +1064,7 @@ function alignToTicket() {
   if (q.get('region') === 'overseas' || q.get('region') === 'domestic') setRegion(q.get('region'), false);
   if (q.get('spend')) { const d = String(q.get('spend')).replace(/[^\d]/g, ''); $('spend').value = d ? Number(d).toLocaleString('en-US') : ''; }
   if (q.get('bonus')) $('bonus').value = q.get('bonus');
+  if (q.get('own')) { const d = String(q.get('own')).replace(/[^\d]/g, ''); $('own').value = d ? Number(d).toLocaleString('en-US') : ''; }
   if (q.get('fee')) $('fee').value = q.get('fee');
   ['opA', 'opB', 'opC', 'opD'].forEach(id => { if (q.get(id)) $(id).value = q.get(id); });
   (q.get('opm') || '').split(',').forEach((m, i) => {
@@ -1121,6 +1256,7 @@ function alignToTicket() {
       num('bonus') > 0 ? $('bonus').value : '',
       op, tk,
       num('own') || '',                                          // 10 目前已有點數
+      mergeTag(),                                                // 11 合併點數：系統id:點數,系統id:點數
     ].map(x => String(x).replace(/[~_]/g, ''));
     while (f.length && f[f.length - 1] === '') f.pop();
     return f.join('~');
@@ -1168,6 +1304,7 @@ function alignToTicket() {
       document.querySelectorAll(`.op-seg[data-row="${n}"] button`).forEach(b => b.classList.toggle('on', b.dataset.m === opMode[n]));
     });
     $('own').value = fmtN(f[10]);                               // 已有點數：放在 fillPrograms 之後，避免換點數系統時被清空
+    mergeFromTag(f[11]);
     syncPickUI(); render();
     return true;
   }
@@ -1201,7 +1338,7 @@ function alignToTicket() {
       let mask = 0; const on = (i, ok) => { if (ok) mask |= 1 << i; };
       on(0, f[1]); on(1, f[2] !== undefined && f[2] !== ''); on(2, f[3]); on(3, f[4] && isFinite(parseFloat(f[4])));
       on(4, f[5]); on(5, f[6] && isFinite(parseFloat(f[6]))); on(6, f[7] && isFinite(parseFloat(f[7]))); on(7, f[8]);
-      on(8, tk && !same); on(9, f[10]); on(10, same); on(11, f[0] === prevHead);
+      on(8, tk && !same); on(9, f[10]); on(10, same); on(11, f[0] === prevHead); on(12, f[11]);
       vi(mask); if (!(mask & 2048)) st(f[0]); prevHead = f[0];
       if (mask & 1) st(f[1]);
       if (mask & 2) vi(+f[2]);
@@ -1224,6 +1361,7 @@ function alignToTicket() {
         if (m & 128) st(t[8]);
       }
       if (mask & 512) vi(+f[10]);
+      if (mask & 4096) st(f[11]);
     });
     let bin = ''; out.forEach(b => { bin += String.fromCharCode(b); });
     return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -1240,7 +1378,7 @@ function alignToTicket() {
       const head = vi(), stateSame = head % 2 === 1, count = Math.min(Math.floor(head / 2), MAX + 1), toks = [];
       let prevTk = '', prevHead = '';
       for (let r = 0; r < count; r++) {
-        const f = new Array(11).fill('');
+        const f = new Array(12).fill('');
         const mask = vi(); f[0] = mask & 2048 ? prevHead : st(); prevHead = f[0];
         if (mask & 1) f[1] = st();
         if (mask & 2) f[2] = String(vi());
@@ -1263,6 +1401,7 @@ function alignToTicket() {
           f[9] = t.join('.').replace(/\.+$/, ''); prevTk = f[9];
         } else if (mask & 1024) f[9] = prevTk;
         if (mask & 512) f[10] = String(vi());
+        if (mask & 4096) f[11] = st();
         while (f.length && f[f.length - 1] === '') f.pop();
         toks.push(f.join('~'));
       }
@@ -1343,6 +1482,7 @@ function alignToTicket() {
     const tokens = text.match(/[A-Za-z0-9$.,%+\-]+|\s+|./gu) || [];
     const lines = []; let line = '';
     for (const tk of tokens) {
+      if (line && /^[、，。）：；」』！？]$/.test(tk)) { line += tk; continue; }   // 標點不放在行首
       if (line && ctx.measureText(line + tk).width > maxW) {
         let cut = -1;
         for (let i = line.length - 1; i >= Math.max(1, line.length - 8); i--) if ('・）、， '.includes(line[i])) { cut = i + 1; break; }
@@ -1517,23 +1657,26 @@ function alignToTicket() {
     if (compare.length < 2) return null;
     const rows = compare.map((c, i) => ({ c, i, cost: costOf(c) }));
     const costRows = rows.filter(r => r.cost);
-    const mode = costRows.length >= 2 && cmpSort !== 'speed' ? 'cost' : 'speed';
+    let mode = costRows.length >= 2 && cmpSort !== 'speed' ? 'cost' : 'speed';
+    if (mode === 'cost' && redeemOnly(costRows)) return redeemImage(rows);
     if (mode === 'cost') rows.sort((a, b) => (a.cost ? a.cost.total : Infinity) - (b.cost ? b.cost.total : Infinity) || a.i - b.i);
     else rows.sort((a, b) => a.c.perMile - b.c.perMile || a.i - b.i);
     const per10k = c => 10000 / c.perMile;
     const maxSpeed = Math.max(...compare.map(per10k), 1), maxCost = Math.max(...costRows.map(r => r.cost.total), 1);
     const best = rows[0];
-    const tkLabel = mode === 'cost' ? (costRows[0].c.tk.label) : '';
-    const title = mode === 'cost' ? '換同一張機票，哪個方案最省？' : '同樣刷卡，哪個方案累積最快？';
-    const texts = [title, tkLabel, ...rows.map(r => `${r.c.sys} → ${r.c.prog}`)];
+    // 各列目標機票不同（例：長榮商務、國泰經濟）時，不寫單一機票，改請讀者看每列的艙等標記
+    const sameTk = mode === 'cost' && costRows.every(r => r.c.tk.label === costRows[0].c.tk.label);
+    const tkLabel = mode === 'cost' ? (sameTk ? costRows[0].c.tk.label : '') : '';
+    const title = mode === 'cost' ? (sameTk ? '換同一張機票，哪個方案最省？' : '換機票，哪個方案最省？') : '同樣刷卡，哪個方案累積最快？';
+    const texts = [title, tkLabel, ...rows.map(r => `${r.c.sys} → ${r.c.prog}`), '商務艙經濟艙豪華經濟艙各方案目標機票不同，請看艙等標記'];
     const paint = ctx => {
       let y = 262;
       ctx.textAlign = 'left'; ctx.fillStyle = C.goldlite; ctx.font = `700 22px ${NUM}`; spaced(ctx, 6);
       ctx.fillText('MILES COMPARISON', 90, y); spaced(ctx, 0);
       const t = fitText(ctx, title, 900, 2, 54, 40, 700, TC);
       ctx.fillStyle = '#ffffff'; y += 28; t.lines.forEach(l => { y += t.size * 1.25; ctx.fillText(l, 90, y); });
-      if (tkLabel) {
-        const s = fitText(ctx, '目標機票：' + tkLabel, 900, 2, 26, 22, 500, TC);
+      if (mode === 'cost') {
+        const s = fitText(ctx, tkLabel ? '目標機票：' + tkLabel : '各方案目標機票不同，請看艙等標記', 900, 2, 26, 22, 500, TC);
         ctx.fillStyle = C.soft; y += 12; s.lines.forEach(l => { y += s.size * 1.45; ctx.fillText(l, 90, y); });
       }
       y += 34;
@@ -1545,16 +1688,19 @@ function alignToTicket() {
         if (isBest) { ctx.fillStyle = 'rgba(199,164,90,.14)'; rrect(ctx, 70, top - 6, 940, h + 12, 4); ctx.fill();
           ctx.strokeStyle = 'rgba(199,164,90,.7)'; ctx.lineWidth = 2; rrect(ctx, 70, top - 6, 940, h + 12, 4); ctx.stroke(); }
         // 字母（加入順序）
+        const cab = mode === 'cost' && row.cost ? cabinOf(c.tk) : null;
         ctx.fillStyle = isBest ? C.gold : 'rgba(229,212,163,.18)'; ctx.beginPath(); ctx.arc(122, top + 44, 26, 0, Math.PI * 2); ctx.fill();
+        if (cab) { ctx.strokeStyle = cab.bar; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(122, top + 44, 29, 0, Math.PI * 2); ctx.stroke(); }
         ctx.fillStyle = isBest ? C.green : C.goldlite; ctx.font = `700 26px ${NUM}`; ctx.textAlign = 'center';
         ctx.fillText(String.fromCharCode(65 + row.i), 122, top + 53); ctx.textAlign = 'left';
+        if (cab) cabinPill(ctx, cab, 122, top + 84);
         // 名稱
         ctx.fillStyle = '#ffffff'; ctx.font = `700 ${nm.size}px ${TC}`;
         let ny = top + 18; nm.lines.forEach(l => { ny += nm.size * 1.3; ctx.fillText(l, 172, ny); });
         // 右側數字
         ctx.textAlign = 'right';
         if (mode === 'cost') {
-          ctx.fillStyle = isBest ? C.goldlite : C.cream; ctx.font = `700 40px ${NUM}`;
+          ctx.fillStyle = cab ? cab.text : isBest ? C.goldlite : C.cream; ctx.font = `700 40px ${NUM}`;
           ctx.fillText(row.cost ? `NT$ ${fmt(row.cost.total)}` : '—', 990, top + 56);
           ctx.fillStyle = C.soft; ctx.font = `400 20px ${TC}`; ctx.fillText(row.cost ? `每 ${fmt2(c.perMile)} 元 = 1 ${c.unit}` : '兌換目標不同', 990, top + 88);
         } else {
@@ -1568,13 +1714,112 @@ function alignToTicket() {
         // 長條
         const by = top + h - 22, frac = mode === 'cost' ? (row.cost ? row.cost.total / maxCost : 0) : per10k(c) / maxSpeed;
         ctx.fillStyle = 'rgba(255,255,255,.08)'; rrect(ctx, 172, by - 14, 560, 14, 7); ctx.fill();
-        if (frac > 0) { ctx.fillStyle = isBest ? C.gold : 'rgba(229,212,163,.55)'; rrect(ctx, 172, by - 14, Math.max(14, 560 * frac), 14, 7); ctx.fill(); }
+        if (frac > 0) { ctx.fillStyle = cab ? cab.bar : isBest ? C.gold : 'rgba(229,212,163,.55)'; rrect(ctx, 172, by - 14, Math.max(14, 560 * frac), 14, 7); ctx.fill(); }
         ctx.fillStyle = 'rgba(246,242,223,.7)'; ctx.font = `400 20px ${TC}`;
         ctx.fillText(mode === 'cost' ? (row.cost ? '換票總成本' : '') : `每消費 1 萬 ≈ ${fmt(per10k(c))} ${c.unit}`, 748, by);
         y = top + h + (k < rows.length - 1 ? 26 : 0);
       });
       y += 34; ctx.fillStyle = C.soft; ctx.font = `400 22px ${TC}`;
       ctx.fillText(mode === 'cost' ? '長條為換票總成本（消費金額＋稅金與燃油附加費），越短越省' : '長條為每消費 1 萬元可得的哩程，越長累積越快', 90, y);
+      if (mode === 'cost') y = cabinLegend(ctx, rows.filter(r => r.cost).map(r => cabinOf(r.c.tk)), y + 44) - 40;
+      return y;
+    };
+    return render2(texts, paint, '用「卡點遊實算」把不同點數放上同一個天平');
+  }
+
+  /* ---- 艙等配色：商務艙金色、經濟艙鼠尾草綠、豪華經濟艙霧藍（都壓在品牌綠底上） ---- */
+  const CABIN = {
+    c: { name: '商務艙', short: '商務', bar: '#c7a45a', text: '#e5d4a3' },
+    pe: { name: '豪華經濟艙', short: '豪經', bar: '#8fa7c2', text: '#c6d4e4' },
+    y: { name: '經濟艙', short: '經濟', bar: '#6fae96', text: '#acd8c6' },
+  };
+  function cabinOf(tk) {
+    const l = tk && tk.label || '';
+    return /商務/.test(l) ? CABIN.c : /豪華|特選/.test(l) ? CABIN.pe : /經濟/.test(l) ? CABIN.y : null;
+  }
+  // 字母下方的艙等小標籤
+  function cabinPill(ctx, cab, cx, y) {
+    ctx.font = `700 18px ${TC}`; const w = ctx.measureText(cab.short).width + 20;
+    ctx.fillStyle = cab.bar + '33'; rrect(ctx, cx - w / 2, y, w, 26, 13); ctx.fill();
+    ctx.strokeStyle = cab.bar; ctx.lineWidth = 1.5; rrect(ctx, cx - w / 2, y, w, 26, 13); ctx.stroke();
+    ctx.fillStyle = cab.text; ctx.textAlign = 'center'; ctx.fillText(cab.short, cx, y + 19); ctx.textAlign = 'left';
+  }
+  // 圖例：只列出圖上有出現的艙等
+  function cabinLegend(ctx, list, y) {
+    const used = Object.values(CABIN).filter(c => list.includes(c));
+    if (used.length < 1) return y;
+    let x = 90; ctx.font = `400 22px ${TC}`;
+    used.forEach(c => {
+      ctx.fillStyle = c.bar; ctx.beginPath(); ctx.arc(x + 8, y - 7, 8, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = C.soft; ctx.fillText(c.name, x + 24, y); x += 24 + ctx.measureText(c.name).width + 36;
+    });
+    return y + 40;
+  }
+
+  /* ---- 比較圖（只有已有點數、沒有消費金額）：比每個方案可換幾張機票 ----
+     每列用自己加入比較時選的目標機票；張數為單程（或使用者選的來回），稅金與燃油附加費另計。 */
+  function redeemImage(rows) {
+    const info = rows.map(row => {
+      const c = row.c, t = c.tk, ok = !!row.cost;
+      const n = ok ? Math.floor(c.miles / t.miles + 1e-9) : 0;
+      return { ...row, n, rem: ok ? Math.floor(c.miles - n * t.miles) : 0, short: ok && n === 0 ? Math.ceil(t.miles - c.miles) : 0 };
+    });
+    const maxN = Math.max(...info.map(r => r.n), 1);
+    const ownTxt = c => [c.own ? `${c.sys.split('＋')[0]} ${fmt(c.own)} ${c.ownUnit || '點'}` : '', ...(c.merge || []).map(m => `${m.short} ${fmt(m.pts)} ${m.unit || '點'}`)].filter(Boolean).join('＋');
+    const owns = new Set(compare.map(ownTxt)), c0 = compare[0];
+    const sub = owns.size === 1 && ownTxt(c0) ? (c0.merge && c0.merge.length ? `以已有 ${ownTxt(c0)} 合併試算` : `以已有 ${fmt(c0.own)} ${c0.ownUnit || '點'}（${c0.sys}）試算`) : '以各方案已有的點數試算';
+    const title = '同樣的點數，可以換幾張機票？';
+    const texts = [title, sub, ...info.map(r => `${r.c.sys} → ${r.c.prog}${r.c.tk ? r.c.tk.label : ''}`), '張可得剩還差換完兌換目標不同未選商務艙經濟艙豪華經濟艙'];
+    const paint = ctx => {
+      let y = 262;
+      ctx.textAlign = 'left'; ctx.fillStyle = C.goldlite; ctx.font = `700 22px ${NUM}`; spaced(ctx, 6);
+      ctx.fillText('MILES TO TICKETS', 90, y); spaced(ctx, 0);
+      const t = fitText(ctx, title, 900, 2, 54, 40, 700, TC);
+      ctx.fillStyle = '#ffffff'; y += 28; t.lines.forEach(l => { y += t.size * 1.25; ctx.fillText(l, 90, y); });
+      const s = fitText(ctx, sub, 900, 2, 26, 22, 500, TC);
+      ctx.fillStyle = C.soft; y += 12; s.lines.forEach(l => { y += s.size * 1.45; ctx.fillText(l, 90, y); });
+      y += 34;
+      info.forEach((row, k) => {
+        const c = row.c, top = y;
+        const nm = fitText(ctx, `${c.sys} → ${c.prog}`, 560, 2, 30, 24, 700, TC);
+        const tkTxt = c.tk ? `目標機票：${c.tk.label}・${fmt(c.tk.miles)} 哩` : '未選目標機票';
+        const tl = fitText(ctx, tkTxt, 560, 3, 22, 18, 400, TC);
+        const h = 24 + nm.lines.length * nm.size * 1.3 + 8 + tl.lines.length * tl.size * 1.45 + 54;
+        // 字母（加入順序）＋艙等顏色外圈、艙等標籤
+        const cab = row.cost ? cabinOf(c.tk) : null;
+        ctx.fillStyle = 'rgba(229,212,163,.18)'; ctx.beginPath(); ctx.arc(122, top + 44, 26, 0, Math.PI * 2); ctx.fill();
+        if (cab) { ctx.strokeStyle = cab.bar; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(122, top + 44, 29, 0, Math.PI * 2); ctx.stroke(); }
+        ctx.fillStyle = C.goldlite; ctx.font = `700 26px ${NUM}`; ctx.textAlign = 'center';
+        ctx.fillText(String.fromCharCode(65 + row.i), 122, top + 53); ctx.textAlign = 'left';
+        if (cab) cabinPill(ctx, cab, 122, top + 84);
+        // 名稱＋目標機票
+        ctx.fillStyle = '#ffffff'; ctx.font = `700 ${nm.size}px ${TC}`;
+        let ny = top + 18; nm.lines.forEach(l => { ny += nm.size * 1.3; ctx.fillText(l, 172, ny); });
+        ctx.fillStyle = C.soft; ctx.font = `400 ${tl.size}px ${TC}`; ny += 8;
+        tl.lines.forEach(l => { ny += tl.size * 1.45; ctx.fillText(l, 172, ny); });
+        // 右側：可換張數、可得哩程
+        ctx.textAlign = 'right';
+        if (row.cost) {
+          ctx.font = `500 26px ${TC}`; ctx.fillStyle = C.soft; ctx.fillText(' 張', 990, top + 58);
+          const uw = ctx.measureText(' 張').width;
+          ctx.fillStyle = row.n > 0 ? (cab ? cab.text : C.goldlite) : C.cream; ctx.font = `700 56px ${NUM}`; ctx.fillText(fmt(row.n), 990 - uw, top + 58);
+          ctx.fillStyle = C.soft; ctx.font = `400 20px ${TC}`; ctx.fillText(`可得 ${fmt(Math.floor(c.miles))} ${c.unit}`, 990, top + 92);
+        } else {
+          ctx.fillStyle = C.cream; ctx.font = `700 40px ${NUM}`; ctx.fillText('—', 990, top + 56);
+          ctx.fillStyle = C.soft; ctx.font = `400 20px ${TC}`; ctx.fillText(c.tk ? '兌換目標不同' : '未選目標機票', 990, top + 88);
+        }
+        ctx.textAlign = 'left';
+        // 長條：可換張數
+        const by = top + h - 22, frac = row.n / maxN;
+        ctx.fillStyle = 'rgba(255,255,255,.08)'; rrect(ctx, 172, by - 14, 560, 14, 7); ctx.fill();
+        if (frac > 0) { ctx.fillStyle = cab ? cab.bar : 'rgba(229,212,163,.7)'; rrect(ctx, 172, by - 14, Math.max(14, 560 * frac), 14, 7); ctx.fill(); }
+        ctx.fillStyle = 'rgba(246,242,223,.7)'; ctx.font = `400 20px ${TC}`;
+        if (row.cost) ctx.fillText(row.n > 0 ? `換完剩 ${fmt(row.rem)} 哩` : `還差 ${fmt(row.short)} 哩`, 748, by);
+        y = top + h + (k < info.length - 1 ? 26 : 0);
+      });
+      y += 34; ctx.fillStyle = C.soft; ctx.font = `400 22px ${TC}`;
+      ctx.fillText('長條為可換張數，越長越多；稅金與燃油附加費每張另計', 90, y);
+      y = cabinLegend(ctx, info.filter(r => r.cost).map(r => cabinOf(r.c.tk)), y + 44) - 40;
       return y;
     };
     return render2(texts, paint, '用「卡點遊實算」把不同點數放上同一個天平');
